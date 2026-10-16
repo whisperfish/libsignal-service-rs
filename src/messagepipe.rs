@@ -17,7 +17,7 @@ pub use crate::{
 
 use crate::{
     push_service::ServiceError,
-    websocket::{self, SignalWebSocket},
+    websocket::{self, InvalidFrame, SignalWebSocket, WsClosingReason},
 };
 
 /// Handle for acknowledging an envelope back to the Signal server.
@@ -108,6 +108,11 @@ impl MessagePipe {
 
         ws.return_request_stream(stream);
 
+        // Signal's requests stop when the socket's task ends; its error says why.
+        if let Some(Err(error)) = ws.outcome().await {
+            sink.send(Err(error)).await?;
+        }
+
         Ok(())
     }
 
@@ -130,11 +135,10 @@ impl MessagePipe {
             // Early returns drop the ack, rejecting the envelope.
             let ack = AckHandle(Some((responder, response)));
             // One that can't be read is answered too, or it holds the queue back.
-            let Some(body) = request.body.as_ref() else {
-                return Err(ServiceError::InvalidFrame {
-                    reason: "request without body.",
-                });
-            };
+            let body = request
+                .body
+                .as_ref()
+                .ok_or(InvalidFrame::EnvelopeWithoutBody)?;
             let envelope = match Envelope::decode(body.as_slice()) {
                 Ok(envelope) => envelope,
                 Err(error) => {
@@ -143,7 +147,11 @@ impl MessagePipe {
             };
             Ok(Some(Incoming::Envelope { envelope, ack }))
         } else if request.is_queue_empty() {
-            let _ = responder.send(response);
+            responder
+                .send(response)
+                .map_err(|_| ServiceError::WsClosing {
+                    reason: WsClosingReason::ResponseUndeliverable,
+                })?;
             Ok(Some(Incoming::QueueEmpty))
         } else {
             // Unknown request type; ack anyway so the server knows
@@ -153,7 +161,11 @@ impl MessagePipe {
                 request.verb.as_deref().unwrap_or("?"),
                 request.path.as_deref().unwrap_or("?"),
             );
-            let _ = responder.send(response);
+            responder
+                .send(response)
+                .map_err(|_| ServiceError::WsClosing {
+                    reason: WsClosingReason::ResponseUndeliverable,
+                })?;
             Ok(None)
         }
     }
