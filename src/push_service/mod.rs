@@ -78,6 +78,7 @@ pub struct PushService {
     user_agent: String,
 }
 
+// Under the 30 s after which Signal's storage service closes an idle connection.
 const POOL_IDLE: Duration = Duration::from_secs(20);
 
 fn client_builder() -> reqwest::ClientBuilder {
@@ -88,6 +89,7 @@ fn client_builder() -> reqwest::ClientBuilder {
     }
     reqwest::ClientBuilder::new()
         .connect_timeout(Duration::from_secs(10))
+        // Not a total timeout: attachments take as long as they take to transfer.
         .read_timeout(Duration::from_secs(65))
         .http1_only()
         .pool_idle_timeout(POOL_IDLE)
