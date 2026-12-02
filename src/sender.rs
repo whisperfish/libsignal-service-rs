@@ -709,6 +709,15 @@ where
                             .await?;
 
                         let _step = session_lock.step().await;
+                        // As in `create_encrypted_message`: theirs may have
+                        // come meanwhile.
+                        if self
+                            .protocol_store
+                            .has_usable_session(&remote_address)
+                            .await?
+                        {
+                            continue;
+                        }
                         process_prekey_bundle(
                             &remote_address,
                             &self
@@ -1063,13 +1072,13 @@ where
             recipient_protocol_address
         );
 
-        // establish a session with the recipient/device if necessary
+        // establish a session with the recipient/device if necessary: no record,
+        // or one without a usable current session (`has_usable_session`)
         // no need to establish a session with ourselves (and our own current device)
-        if self
+        if !self
             .protocol_store
-            .load_session(&recipient_protocol_address)
+            .has_usable_session(&recipient_protocol_address)
             .await?
-            .is_none()
         {
             info!(
                 "establishing new session with {}",
@@ -1111,6 +1120,23 @@ where
                     pre_key_bundle.device_id()?,
                 )
                 .await?;
+
+                // A message of theirs may have started a session while the
+                // bundle was fetched. One of ours would archive it, and when
+                // both sides do that, each sends on a session the other has
+                // only archived: neither is acknowledged, until libsignal
+                // breaks the deadlock.
+                if self
+                    .protocol_store
+                    .has_usable_session(&pre_key_address)
+                    .await?
+                {
+                    debug!(
+                        "a session with {} started while its bundle was fetched",
+                        pre_key_address
+                    );
+                    continue;
+                }
 
                 process_prekey_bundle(
                     &pre_key_address,
