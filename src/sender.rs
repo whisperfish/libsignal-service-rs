@@ -836,20 +836,14 @@ where
     }
 
     /// The devices of `recipient`'s that a sender-key message goes to, with
-    /// their registration ids: those we have sessions with, a session made
-    /// with its primary first if there is none.
+    /// their registration ids: those we have sessions with, and its primary.
+    /// A session is started with each that has none to encrypt on
+    /// ([`SessionStoreExt::has_usable_session`]), as for a message to one
+    /// recipient.
     pub async fn sender_key_devices(
         &mut self,
         recipient: ServiceId,
     ) -> Result<Vec<(DeviceId, u32)>, MessageSenderError> {
-        let primary = recipient.to_protocol_address(*DEFAULT_DEVICE_ID)?;
-        if self.protocol_store.load_session(&primary).await?.is_none() {
-            let missing = MismatchedDevices {
-                missing_devices: vec![*DEFAULT_DEVICE_ID],
-                extra_devices: Vec::new(),
-            };
-            self.mend_mismatched_devices(recipient, &missing).await?;
-        }
         let mut devices: Vec<DeviceId> = self
             .protocol_store
             .get_sub_device_sessions(&recipient)
@@ -857,9 +851,26 @@ where
         devices.push(*DEFAULT_DEVICE_ID);
         devices.sort();
         devices.dedup();
+        let mut missing_devices = Vec::new();
+        for device in &devices {
+            let address = recipient.to_protocol_address(*device)?;
+            if !self.protocol_store.has_usable_session(&address).await? {
+                missing_devices.push(*device);
+            }
+        }
+        if !missing_devices.is_empty() {
+            let missing = MismatchedDevices {
+                missing_devices,
+                extra_devices: Vec::new(),
+            };
+            self.mend_mismatched_devices(recipient, &missing).await?;
+        }
         let mut found = Vec::new();
         for device in devices {
             let address = recipient.to_protocol_address(device)?;
+            if !self.protocol_store.has_usable_session(&address).await? {
+                continue;
+            }
             if let Some(session) =
                 self.protocol_store.load_session(&address).await?
             {
