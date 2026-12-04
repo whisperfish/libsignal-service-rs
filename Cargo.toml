@@ -54,11 +54,11 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "stream",
 ] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 reqwest-websocket = { version = "0.6.0", features = ["json"] }
 tonic = { version = "0.14", default-features = false, features = [
   "transport",
-  "tls-ring",
+  "tls-aws-lc",
 ] }
 
 tracing = { version = "0.1", features = ["log"] }
