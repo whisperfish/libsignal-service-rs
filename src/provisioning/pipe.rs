@@ -109,7 +109,9 @@ impl ProvisioningPipe {
                         &BASE64_RELAXED.encode(
                             self.provisioning_cipher.public_key().serialize(),
                         ),
-                    );
+                    )
+                    // https://github.com/signalapp/Signal-Desktop/blob/main/ts/textsecure/Provisioner.preload.ts
+                    .append_pair("capabilities", "nopni,nopni2");
 
                 // acknowledge
                 responder
