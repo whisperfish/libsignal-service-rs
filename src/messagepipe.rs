@@ -50,21 +50,16 @@ impl AckHandle {
     }
 }
 
-/// The answer for an envelope that wasn't handled: the server keeps it.
-fn not_handled(id: Option<u64>) -> WebSocketResponseMessage {
-    WebSocketResponseMessage {
-        id,
-        status: Some(500),
-        message: Some("Internal Server Error".to_string()),
-        ..Default::default()
-    }
-}
-
 impl Drop for AckHandle {
     fn drop(&mut self) {
         if let Some((responder, response)) = self.0.take() {
             tracing::debug!("envelope dropped unacknowledged; the server will deliver it again");
-            let _ = responder.send(not_handled(response.id));
+            let _ = responder.send(WebSocketResponseMessage {
+                id: response.id,
+                status: Some(500),
+                message: Some("Internal Server Error".to_string()),
+                ..Default::default()
+            });
         }
     }
 }
@@ -132,9 +127,10 @@ impl MessagePipe {
         let response = WebSocketResponseMessage::from_request(&request);
 
         if request.is_signal_service_envelope() {
+            // Early returns drop the ack, rejecting the envelope.
+            let ack = AckHandle(Some((responder, response)));
             // One that can't be read is answered too, or it holds the queue back.
             let Some(body) = request.body.as_ref() else {
-                let _ = responder.send(not_handled(request.id));
                 return Err(ServiceError::InvalidFrame {
                     reason: "request without body.",
                 });
@@ -142,11 +138,9 @@ impl MessagePipe {
             let envelope = match Envelope::decode(body.as_slice()) {
                 Ok(envelope) => envelope,
                 Err(error) => {
-                    let _ = responder.send(not_handled(request.id));
                     return Err(error.into());
                 },
             };
-            let ack = AckHandle(Some((responder, response)));
             Ok(Some(Incoming::Envelope { envelope, ack }))
         } else if request.is_queue_empty() {
             let _ = responder.send(response);
