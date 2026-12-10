@@ -86,9 +86,10 @@ impl PushService {
     ) -> Self {
         let cfg: ServiceConfiguration = env.into();
 
-        // Use the ring provider except if the application already installed one.
+        // Use the aws-lc-rs provider except if the application already installed one.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ =
+                rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
         let client = reqwest::ClientBuilder::new()
