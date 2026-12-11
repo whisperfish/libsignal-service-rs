@@ -53,7 +53,7 @@ impl AckHandle {
 impl Drop for AckHandle {
     fn drop(&mut self) {
         if let Some((responder, response)) = self.0.take() {
-            tracing::debug!("envelope dropped unacknowledged; the server will deliver it again");
+            tracing::warn!("envelope dropped unacknowledged; the server will deliver it again");
             let _ = responder.send(WebSocketResponseMessage {
                 id: response.id,
                 status: Some(500),
