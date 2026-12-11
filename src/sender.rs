@@ -619,6 +619,7 @@ where
         let content_bytes = content.encode_to_vec();
 
         let mut rng = rng();
+        let session_lock = self.cipher.session_lock().clone();
 
         for _ in 0..4u8 {
             let Some(EncryptedMessages {
@@ -686,6 +687,7 @@ where
                             "dropping session with device {}",
                             extra_device_id
                         );
+                        let _step = session_lock.step().await;
                         self.protocol_store
                             .delete_service_addr_device_session(
                                 &recipient
@@ -706,6 +708,16 @@ where
                             .get_pre_key(&recipient, *missing_device_id)
                             .await?;
 
+                        let _step = session_lock.step().await;
+                        // As in `create_encrypted_message`: theirs may have
+                        // come meanwhile.
+                        if self
+                            .protocol_store
+                            .has_usable_session(&remote_address)
+                            .await?
+                        {
+                            continue;
+                        }
                         process_prekey_bundle(
                             &remote_address,
                             &self
@@ -734,6 +746,7 @@ where
                             "dropping session with device {}",
                             extra_device_id
                         );
+                        let _step = session_lock.step().await;
                         self.protocol_store
                             .delete_service_addr_device_session(
                                 &recipient
@@ -995,7 +1008,12 @@ where
                         // the NotFound error is an indicator of session corruption.
                         // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
                         tracing::warn!("Potential session corruption for {}, deleting session", addr);
-                        match self.protocol_store.delete_session(&addr).await {
+                        let session_lock = self.cipher.session_lock().clone();
+                        let step = session_lock.step().await;
+                        let deleted =
+                            self.protocol_store.delete_session(&addr).await;
+                        drop(step);
+                        match deleted {
                             Ok(()) => continue,
                             Err(error) => {
                                 tracing::warn!(%error, %addr, "failed to delete session");
@@ -1054,13 +1072,13 @@ where
             recipient_protocol_address
         );
 
-        // establish a session with the recipient/device if necessary
+        // establish a session with the recipient/device if necessary: no record,
+        // or one without a usable current session (`has_usable_session`)
         // no need to establish a session with ourselves (and our own current device)
-        if self
+        if !self
             .protocol_store
-            .load_session(&recipient_protocol_address)
+            .has_usable_session(&recipient_protocol_address)
             .await?
-            .is_none()
         {
             info!(
                 "establishing new session with {}",
@@ -1084,6 +1102,9 @@ where
             };
 
             let mut rng = rng();
+            // The bundles are fetched first: no step waits on the network.
+            let session_lock = self.cipher.session_lock().clone();
+            let _step = session_lock.step().await;
 
             for pre_key_bundle in pre_keys {
                 if recipient == &self.local_aci
@@ -1099,6 +1120,23 @@ where
                     pre_key_bundle.device_id()?,
                 )
                 .await?;
+
+                // A message of theirs may have started a session while the
+                // bundle was fetched. One of ours would archive it, and when
+                // both sides do that, each sends on a session the other has
+                // only archived: neither is acknowledged, until libsignal
+                // breaks the deadlock.
+                if self
+                    .protocol_store
+                    .has_usable_session(&pre_key_address)
+                    .await?
+                {
+                    debug!(
+                        "a session with {} started while its bundle was fetched",
+                        pre_key_address
+                    );
+                    continue;
+                }
 
                 process_prekey_bundle(
                     &pre_key_address,
