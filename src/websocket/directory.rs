@@ -10,6 +10,7 @@ use libsignal_net::connect_state::{
 };
 use libsignal_net::enclave::AnyEnclaveEndpoint;
 use libsignal_net_infra::dns::DnsResolver;
+use libsignal_net_infra::route::{ConnectionProxyConfig, DirectOrProxyMode};
 use libsignal_net_infra::utils::no_network_change_events;
 use reqwest::Method;
 use serde::Deserialize;
@@ -78,14 +79,36 @@ impl SignalWebSocket<Identified> {
         // 2. Set up connection infrastructure
         let connect_state = ConnectState::new(SUGGESTED_CONNECT_CONFIG);
         let network_change_event = no_network_change_events();
-        let static_map = std::collections::HashMap::from([env
-            .cdsi
-            .domain_config
-            .static_fallback(libsignal_net::env::StaticIpOrder::HARDCODED)]);
-        let dns_resolver = DnsResolver::new_with_static_fallback(
-            static_map,
-            &network_change_event,
-        );
+        let proxy = crate::proxy::get()
+            .map(|proxy| {
+                ConnectionProxyConfig::from_parts(
+                    "http",
+                    proxy.host(),
+                    std::num::NonZeroU16::new(proxy.port()),
+                    None,
+                )
+            })
+            .transpose()
+            .map_err(|_| ServiceError::InvalidFrame {
+                reason: "proxy not usable for CDSI",
+            })?;
+        // Behind a proxy, names go to the proxy unresolved (`http` routes are
+        // `ResolvedRemotely`) and the proxy's own address is an IP literal
+        // (`Proxy::parse`), so this resolver is never asked to look anything up.
+        let dns_resolver = if proxy.is_some() {
+            DnsResolver::new(&network_change_event)
+        } else {
+            let static_map = std::collections::HashMap::from([env
+                .cdsi
+                .domain_config
+                .static_fallback(
+                    libsignal_net::env::StaticIpOrder::HARDCODED,
+                )]);
+            DnsResolver::new_with_static_fallback(
+                static_map,
+                &network_change_event,
+            )
+        };
 
         let connection_resources = ConnectionResources {
             connect_state: &connect_state,
@@ -94,16 +117,17 @@ impl SignalWebSocket<Identified> {
             confirmation_header_name: None,
         };
 
-        // 3. Connect to CDSI using DirectOrProxyProvider::direct() wrapper
+        // 3. Connect to CDSI, through the proxy only if one is set
         let cdsi_endpoint = &env.cdsi;
         let cdsi_connection = CdsiConnection::connect_with(
             connection_resources,
             env.cdsi.domain_config.connect.service,
-            libsignal_net_infra::route::DirectOrProxyProvider::direct(
-                cdsi_endpoint.enclave_websocket_provider(
+            libsignal_net_infra::route::DirectOrProxyProvider {
+                inner: cdsi_endpoint.enclave_websocket_provider(
                     libsignal_net_infra::EnableDomainFronting::No,
                 ),
-            ),
+                mode: DirectOrProxyMode::maybe_proxy(proxy),
+            },
             cdsi_endpoint.ws_config,
             &cdsi_endpoint.params,
             &auth,

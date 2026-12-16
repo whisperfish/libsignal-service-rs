@@ -92,7 +92,7 @@ impl PushService {
                 rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
-        let client = reqwest::ClientBuilder::new()
+        let mut builder = reqwest::ClientBuilder::new()
             .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
                 reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
             }))
@@ -100,9 +100,14 @@ impl PushService {
             // Not a total timeout: attachments take as long as they take to transfer.
             .read_timeout(Duration::from_secs(65))
             .user_agent(user_agent.as_ref())
-            .http1_only()
-            .build()
-            .unwrap();
+            .http1_only();
+        if let Some(proxy) = crate::proxy::get() {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.url().as_str())
+                    .expect("validated by Proxy::parse"),
+            );
+        }
+        let client = builder.build().unwrap();
 
         Self {
             servers: env,

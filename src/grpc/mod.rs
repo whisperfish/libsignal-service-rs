@@ -68,6 +68,55 @@ impl ChatInterceptor {
     }
 }
 
+/// Through the proxy when one is set ([`crate::proxy`]); TLS stays end to end.
+fn channel(endpoint: &Endpoint) -> Channel {
+    match crate::proxy::get() {
+        Some(proxy) => {
+            endpoint.connect_with_connector_lazy(ProxyConnector(proxy))
+        },
+        None => endpoint.connect_lazy(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProxyConnector(&'static crate::proxy::Proxy);
+
+impl tonic::codegen::Service<tonic::codegen::http::Uri> for ProxyConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Self::Response, Self::Error>,
+                > + Send,
+        >,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: tonic::codegen::http::Uri) -> Self::Future {
+        let proxy = self.0;
+        Box::pin(async move {
+            let host = uri.host().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "gRPC URI has no host",
+                )
+            })?;
+            let port = uri.port_u16().unwrap_or(443);
+            proxy
+                .connect(host, port)
+                .await
+                .map(hyper_util::rt::TokioIo::new)
+        })
+    }
+}
+
 /// Lazily-connected HTTP/2 channels to the chat server's gRPC endpoint.
 ///
 /// Authenticated and unauthenticated calls use separate connections, as libsignal does.
@@ -85,13 +134,13 @@ impl GrpcChannels {
     ) -> Result<Self, ServiceError> {
         let endpoint = endpoint(cfg, user_agent)?;
         let unauthenticated = InterceptedService::new(
-            endpoint.connect_lazy(),
+            channel(&endpoint),
             ChatInterceptor::unauthenticated(),
         );
         let authenticated = credentials
             .map(|auth| {
                 Ok::<_, ServiceError>(InterceptedService::new(
-                    endpoint.connect_lazy(),
+                    channel(&endpoint),
                     ChatInterceptor::authenticated(auth)?,
                 ))
             })

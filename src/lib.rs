@@ -23,6 +23,7 @@ pub mod profile_name;
 #[allow(clippy::derive_partial_eq_without_eq)]
 pub mod proto;
 pub mod provisioning;
+pub mod proxy;
 pub mod push_service;
 pub mod receiver;
 pub mod sender;
