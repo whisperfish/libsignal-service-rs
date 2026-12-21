@@ -2,9 +2,11 @@ use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use libsignal_core::{Aci, ServiceIdKind};
 use libsignal_net_grpc::proto::chat::account::{
     accounts_anonymous_client::AccountsAnonymousClient,
-    accounts_client::AccountsClient, lookup_username_hash_response,
-    lookup_username_link_response, set_username_link_response,
-    LookupUsernameHashRequest, LookupUsernameLinkRequest,
+    accounts_client::AccountsClient, confirm_username_hash_response,
+    lookup_username_hash_response, lookup_username_link_response,
+    reserve_username_hash_response, set_username_link_response,
+    ConfirmUsernameHashRequest, LookupUsernameHashRequest,
+    LookupUsernameLinkRequest, ReserveUsernameHashRequest,
     SetUsernameLinkRequest,
 };
 
@@ -181,6 +183,127 @@ fn parse_username_link(
 }
 
 impl SignalWebSocket<Identified> {
+    /// Reserves the first free one of `hashes` and returns it.
+    // Based on libsignal-net
+    pub async fn reserve_username_hash(
+        &mut self,
+        hashes: &[[u8; 32]],
+    ) -> Result<[u8; 32], ServiceError> {
+        use reserve_username_hash_response::Response;
+        let response = AccountsClient::new(self.grpc.authenticated()?)
+            .reserve_username_hash(ReserveUsernameHashRequest {
+                username_hashes: hashes
+                    .iter()
+                    .map(|hash| hash.to_vec())
+                    .collect(),
+            })
+            .await?
+            .into_inner();
+        match response.response {
+            Some(Response::UsernameHash(hash)) => {
+                hash.try_into().map_err(|_| ServiceError::InvalidFrame {
+                    reason: "reserved username hash is not 32 bytes",
+                })
+            },
+            Some(Response::UsernameNotAvailable(_)) => {
+                Err(ServiceError::UsernameTaken)
+            },
+            None => Err(ServiceError::InvalidFrame {
+                reason: "empty ReserveUsernameHash response",
+            }),
+        }
+    }
+
+    /// Makes a reserved username the account's, with its link encrypted
+    /// value (see `usernames::create_for_username`); returns the link handle.
+    // Based on libsignal-net
+    pub async fn confirm_username_hash(
+        &mut self,
+        hash: &[u8; 32],
+        proof: &[u8],
+        encrypted_username: &[u8],
+    ) -> Result<uuid::Uuid, ServiceError> {
+        use confirm_username_hash_response::Response;
+        let response = AccountsClient::new(self.grpc.authenticated()?)
+            .confirm_username_hash(ConfirmUsernameHashRequest {
+                username_hash: hash.to_vec(),
+                zk_proof: proof.to_vec(),
+                username_ciphertext: encrypted_username.to_vec(),
+            })
+            .await?
+            .into_inner();
+        match response.response {
+            Some(Response::ConfirmedUsernameHash(confirmed)) => {
+                uuid::Uuid::from_slice(&confirmed.username_link_handle).map_err(
+                    |_| ServiceError::InvalidFrame {
+                        reason: "invalid username link handle",
+                    },
+                )
+            },
+            Some(Response::ReservationNotFound(_)) => {
+                Err(ServiceError::UsernameReservationInvalid)
+            },
+            Some(Response::UsernameNotAvailable(_)) => {
+                Err(ServiceError::UsernameTaken)
+            },
+            None => Err(ServiceError::InvalidFrame {
+                reason: "empty ConfirmUsernameHash response",
+            }),
+        }
+    }
+
+    /// Sets the account's username, as Signal's apps do: a nickname without a
+    /// discriminator gets the first free one of a set of random candidates,
+    /// "nickname.42" is taken as it is. Returns the username and its link.
+    pub async fn set_username(
+        &mut self,
+        nickname: &str,
+    ) -> Result<(usernames::Username, url::Url), ServiceError> {
+        let invalid = |_| ServiceError::InvalidFrame {
+            reason: "invalid username",
+        };
+        let candidates: Vec<usernames::Username> = if nickname.contains('.') {
+            vec![usernames::Username::new(nickname).map_err(invalid)?]
+        } else {
+            usernames::Username::candidates_from(
+                &mut rand::rng(),
+                nickname,
+                usernames::NicknameLimits::default(),
+            )
+            .map_err(invalid)?
+            .iter()
+            .map(|c| usernames::Username::new(c))
+            .collect::<Result<_, _>>()
+            .map_err(invalid)?
+        };
+        let hashes: Vec<[u8; 32]> =
+            candidates.iter().map(|c| c.hash()).collect();
+        let reserved = self.reserve_username_hash(&hashes).await?;
+        let username = candidates
+            .into_iter()
+            .find(|c| c.hash() == reserved)
+            .ok_or(ServiceError::InvalidFrame {
+                reason:
+                    "server reserved a username hash that was not asked for",
+            })?;
+
+        let mut randomness = [0u8; 32];
+        rand::Rng::fill(&mut rand::rng(), &mut randomness);
+        let proof = username.proof(&randomness).map_err(invalid)?;
+        let (entropy, encrypted) = usernames::create_for_username(
+            &mut rand::rng(),
+            username.to_string(),
+            None,
+        )
+        .map_err(|_e| ServiceError::InvalidFrame {
+            reason: "username too long to encrypt",
+        })?;
+        let handle = self
+            .confirm_username_hash(&reserved, &proof, &encrypted)
+            .await?;
+        Ok((username, generate_username_link(handle, &entropy)))
+    }
+
     /// Sets the account's username link to encrypt `username` and returns the
     /// shareable `https://signal.me/#eu/...` link.
     ///
