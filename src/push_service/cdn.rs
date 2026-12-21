@@ -32,6 +32,12 @@ pub struct AttachmentV2UploadAttributes {
     signature: String,
 }
 
+impl AttachmentV2UploadAttributes {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
 impl From<crate::proto::AvatarUploadAttributes>
     for AttachmentV2UploadAttributes
 {
