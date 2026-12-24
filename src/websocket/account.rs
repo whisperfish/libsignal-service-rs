@@ -126,6 +126,25 @@ mod test {
         assert!(json.contains("usernameChangeSyncMessage"));
         assert!(json.contains("profiles_v2"));
     }
+
+    #[test]
+    fn whoami_without_a_phone_number() {
+        use libsignal_net_grpc::proto::chat::common::{
+            AccountIdentifiers, IdentityType, ServiceIdentifier,
+        };
+
+        let identifiers = AccountIdentifiers {
+            service_identifiers: vec![ServiceIdentifier {
+                identity_type: IdentityType::Aci.into(),
+                uuid: uuid::Uuid::from_u128(1).into_bytes().to_vec(),
+            }],
+            ..Default::default()
+        };
+        let whoami = super::WhoAmIResponse::try_from(identifiers)
+            .expect("parse identifiers");
+        assert_eq!(whoami.number, None);
+        assert_eq!(whoami.pni, None);
+    }
 }
 
 #[derive(Debug)]
@@ -133,7 +152,8 @@ pub struct WhoAmIResponse {
     pub aci: Uuid,
     /// None when the account has no PNI.
     pub pni: Option<Uuid>,
-    pub number: libsignal_core::E164,
+    /// None when the account has no phone number.
+    pub number: Option<libsignal_core::E164>,
     /// Hash of the account's username, if one is set.
     pub username_hash: Option<Vec<u8>>,
     /// Handle (UUID) of the account's username link, if one is set.
@@ -143,40 +163,55 @@ pub struct WhoAmIResponse {
     pub username_link_handle: Option<Uuid>,
 }
 
-impl SignalWebSocket<websocket::Identified> {
-    /// Method used to check our own UUID
-    pub async fn whoami(&mut self) -> Result<WhoAmIResponse, ServiceError> {
-        const INVALID: ServiceError = ServiceError::InvalidFrame {
-            reason: "invalid GetAccountIdentity response",
-        };
+const INVALID_IDENTITY: ServiceError = ServiceError::InvalidFrame {
+    reason: "invalid GetAccountIdentity response",
+};
+
+impl TryFrom<AccountIdentifiers> for WhoAmIResponse {
+    type Error = ServiceError;
+
+    fn try_from(identifiers: AccountIdentifiers) -> Result<Self, ServiceError> {
         let AccountIdentifiers {
             service_identifiers,
             e164,
             username_hash,
             username_link_handle,
-        } = AccountsClient::new(self.grpc.authenticated()?)
-            .get_account_identity(GetAccountIdentityRequest {})
-            .await?
-            .into_inner()
-            .account_identifiers
-            .ok_or(INVALID)?;
+        } = identifiers;
         let uuid_of = |kind: IdentityType| {
             service_identifiers
                 .iter()
                 .find(|id| id.identity_type() == kind)
-                .map(|id| Uuid::from_slice(&id.uuid).map_err(|_| INVALID))
+                .map(|id| {
+                    Uuid::from_slice(&id.uuid).map_err(|_| INVALID_IDENTITY)
+                })
                 .transpose()
         };
         Ok(WhoAmIResponse {
-            aci: uuid_of(IdentityType::Aci)?.ok_or(INVALID)?,
+            aci: uuid_of(IdentityType::Aci)?.ok_or(INVALID_IDENTITY)?,
             pni: uuid_of(IdentityType::Pni)?,
-            number: e164.parse().map_err(|_| INVALID)?,
+            number: (!e164.is_empty())
+                .then(|| e164.parse())
+                .transpose()
+                .map_err(|_| INVALID_IDENTITY)?,
             username_hash: (!username_hash.is_empty()).then_some(username_hash),
             username_link_handle: (!username_link_handle.is_empty())
                 .then(|| Uuid::from_slice(&username_link_handle))
                 .transpose()
-                .map_err(|_| INVALID)?,
+                .map_err(|_| INVALID_IDENTITY)?,
         })
+    }
+}
+
+impl SignalWebSocket<websocket::Identified> {
+    /// Method used to check our own UUID
+    pub async fn whoami(&mut self) -> Result<WhoAmIResponse, ServiceError> {
+        AccountsClient::new(self.grpc.authenticated()?)
+            .get_account_identity(GetAccountIdentityRequest {})
+            .await?
+            .into_inner()
+            .account_identifiers
+            .ok_or(INVALID_IDENTITY)?
+            .try_into()
     }
 
     /// Fetches a list of all devices tied to the authenticated account.
