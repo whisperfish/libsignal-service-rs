@@ -435,15 +435,20 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
-                self.try_send_message(
-                    self.local_aci.into(),
-                    None,
-                    &body,
-                    timestamp,
-                    false,
-                    false,
-                )
-                .await?;
+                // A lost copy to our own devices doesn't unsend the message.
+                if let Err(error) = self
+                    .try_send_message(
+                        self.local_aci.into(),
+                        None,
+                        &body,
+                        timestamp,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    error!(%error, "failed to send a synchronization message");
+                }
             }
         }
 
