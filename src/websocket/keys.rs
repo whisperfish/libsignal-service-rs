@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use libsignal_core::DeviceId;
 use libsignal_protocol::{
     kem::{Key, Public},
@@ -233,7 +235,26 @@ impl SignalWebSocket<websocket::Identified> {
         self.fetch_pre_keys(destination, device_id).await
     }
 
+    /// Does not ask again for what the server has just refused.
     async fn fetch_pre_keys(
+        &mut self,
+        destination: &ServiceId,
+        device_id: Option<DeviceId>,
+    ) -> Result<Vec<PreKeyBundle>, ServiceError> {
+        let target = (*destination, device_id);
+        let standing =
+            self.pre_key_refusals().standing(&target, Instant::now());
+        if let Some(error) = standing {
+            tracing::debug!(%error, "pre-keys were refused, not asking again");
+            return Err(error);
+        }
+        let answer = self.request_pre_keys(destination, device_id).await;
+        self.pre_key_refusals()
+            .record(target, Instant::now(), &answer);
+        answer
+    }
+
+    async fn request_pre_keys(
         &mut self,
         destination: &ServiceId,
         device_id: Option<DeviceId>,
