@@ -22,20 +22,20 @@ impl fmt::Debug for SessionLock {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, time::SystemTime};
+    use std::{cell::RefCell, rc::Rc};
 
     use async_trait::async_trait;
     use base64::Engine;
     use futures::FutureExt;
     use libsignal_core::DeviceId;
     use libsignal_protocol::{
-        kem, process_prekey_bundle, Direction, GenericSignedPreKey,
-        IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore,
-        InMemSessionStore, InMemSignalProtocolStore, KeyPair, KyberPreKeyId,
-        KyberPreKeyRecord, KyberPreKeyStore, PreKeyBundle, PreKeyId,
-        PreKeyRecord, PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
-        SenderKeyRecord, SenderKeyStore, ServiceId, SessionRecord,
-        SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
+        kem, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
+        IdentityKeyPair, IdentityKeyStore, InMemSessionStore,
+        InMemSignalProtocolStore, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
+        KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeyStore,
+        ProtocolAddress, ProtocolStore, PublicKey, SenderKeyRecord,
+        SenderKeyStore, ServiceId, SessionRecord, SessionStore,
+        SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
         SignedPreKeyStore, Timestamp,
     };
     use prost::Message;
@@ -282,22 +282,15 @@ mod tests {
         .unwrap()
     }
 
-    async fn alice_and_bob() -> (Yielding, Cipher, Cipher) {
+    async fn alice_and_bob() -> (Yielding, Cipher, Cipher, PreKeyBundle) {
         let (alice, _) = store(ALICE);
         let (mut bob, identity) = store(BOB);
-        process_prekey_bundle(
-            &address(BOB),
-            &address(ALICE),
-            &mut alice.clone(),
-            &mut alice.clone(),
-            &bundle(&mut bob, &identity).await,
-            SystemTime::now(),
-            &mut rng(),
-        )
-        .await
-        .unwrap();
-        let cipher = ServiceCipher::new(alice.clone(), vec![], address(ALICE));
-        (alice, cipher, ServiceCipher::new(bob, vec![], address(BOB)))
+        let bundle = bundle(&mut bob, &identity).await;
+        let mut cipher =
+            ServiceCipher::new(alice.clone(), vec![], address(ALICE));
+        cipher.start_session(&address(BOB), &bundle).await.unwrap();
+        let bob = ServiceCipher::new(bob, vec![], address(BOB));
+        (alice, cipher, bob, bundle)
     }
 
     fn another(cipher: &Cipher, one_lock: bool) -> Cipher {
@@ -339,7 +332,7 @@ mod tests {
     }
 
     async fn two_at_once(one_lock: bool) -> [Result<()>; 2] {
-        let (_, mut alice, mut bob) = alice_and_bob().await;
+        let (_, mut alice, mut bob, _) = alice_and_bob().await;
         let mut other = another(&alice, one_lock);
         let (one, two) = futures::join!(
             write(&mut alice, ALICE, BOB),
@@ -370,7 +363,7 @@ mod tests {
         one_lock: bool,
         head_start: usize,
     ) -> Result<()> {
-        let (_, mut alice, mut bob) = alice_and_bob().await;
+        let (_, mut alice, mut bob, _) = alice_and_bob().await;
         // Leaves Bob's next message turning Alice's ratchet.
         read(&mut bob, write(&mut alice, ALICE, BOB).await).await?;
         read(&mut alice, write(&mut bob, BOB, ALICE).await).await?;
@@ -411,31 +404,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unusable_session_is_deleted_unless_replaced() {
-        let (mut store, cipher, _) = alice_and_bob().await;
-        let bob = address(BOB);
-        let fresh = store.load_session(&bob).await.unwrap().unwrap();
-        let mut unusable = fresh.clone();
-        unusable.archive_current_state().unwrap();
+    async fn a_new_session_keeps_the_archived_one() {
+        let (mut store, mut alice, mut bob, bundle) = alice_and_bob().await;
+        let address = address(BOB);
+        read(&mut bob, write(&mut alice, ALICE, BOB).await)
+            .await
+            .unwrap();
+        let pending = write(&mut bob, BOB, ALICE).await;
 
-        store.store_session(&bob, &unusable).await.unwrap();
-        let step = cipher.session_lock().step().await;
-        let (deleted, ()) =
-            futures::join!(cipher.delete_unusable_session(&bob), async {
-                store.store_session(&bob, &fresh).await.unwrap();
-                drop(step);
-            });
-        deleted.unwrap();
-        assert!(store.load_session(&bob).await.unwrap().is_some());
+        // As libsignal does to break a deadlock of two sessions started at once.
+        let mut session = store.load_session(&address).await.unwrap().unwrap();
+        session.archive_current_state().unwrap();
+        store.store_session(&address, &session).await.unwrap();
+        assert!(!alice.has_usable_session(&address).await.unwrap());
 
-        store.store_session(&bob, &unusable).await.unwrap();
-        cipher.delete_unusable_session(&bob).await.unwrap();
-        assert!(store.load_session(&bob).await.unwrap().is_none());
+        alice.start_session(&address, &bundle).await.unwrap();
+        assert!(alice.has_usable_session(&address).await.unwrap());
+        read(&mut alice, pending).await.unwrap();
+        read(&mut bob, write(&mut alice, ALICE, BOB).await)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_bundle_leaves_a_usable_session() {
+        let (store, mut alice, _, bundle) = alice_and_bob().await;
+        let address = address(BOB);
+        let before = store.load_session(&address).await.unwrap().unwrap();
+        alice.start_session(&address, &bundle).await.unwrap();
+        let after = store.load_session(&address).await.unwrap().unwrap();
+        assert_eq!(before.serialize().unwrap(), after.serialize().unwrap());
     }
 
     #[tokio::test]
     async fn only_the_registration_sent_to_is_deleted_as_stale() {
-        let (store, cipher, _) = alice_and_bob().await;
+        let (store, cipher, ..) = alice_and_bob().await;
         let bob = address(BOB);
         for (sent_to, kept) in [(BOB + 1, true), (BOB, false)] {
             cipher

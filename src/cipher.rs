@@ -5,11 +5,12 @@ use base64::prelude::*;
 use libsignal_core::ServiceIdKind;
 use libsignal_protocol::{
     group_decrypt, message_decrypt_prekey, message_decrypt_signal,
-    message_encrypt, process_sender_key_distribution_message,
-    sealed_sender_decrypt_to_usmc, sealed_sender_encrypt,
-    CiphertextMessageType, DeviceId, IdentityKeyStore, KyberPreKeyStore,
-    PlaintextContent, Pni, PreKeySignalMessage, PreKeyStore, ProtocolAddress,
-    ProtocolStore, PublicKey, SealedSenderDecryptionResult, SenderCertificate,
+    message_encrypt, process_prekey_bundle,
+    process_sender_key_distribution_message, sealed_sender_decrypt_to_usmc,
+    sealed_sender_encrypt, CiphertextMessageType, DeviceId, IdentityKeyStore,
+    KyberPreKeyStore, PlaintextContent, Pni, PreKeyBundle, PreKeySignalMessage,
+    PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
+    SealedSenderDecryptionResult, SenderCertificate,
     SenderKeyDistributionMessage, SenderKeyStore, ServiceId, SessionNotFound,
     SessionRecord, SessionStore, SessionUsabilityRequirements, SignalMessage,
     SignalProtocolError, SignedPreKeyStore, Timestamp,
@@ -100,21 +101,36 @@ where
         &self.session_lock
     }
 
-    pub(crate) async fn delete_unusable_session(
+    pub(crate) async fn has_usable_session(
         &self,
         address: &ProtocolAddress,
+    ) -> Result<bool, SignalProtocolError> {
+        let session = self.protocol_store.load_session(address).await?;
+        Ok(session.is_some_and(|session| has_usable_session(&session)))
+    }
+
+    /// Keeps archived sessions: the peer may still be sending on one.
+    pub(crate) async fn start_session(
+        &mut self,
+        address: &ProtocolAddress,
+        bundle: &PreKeyBundle,
     ) -> Result<(), SignalProtocolError> {
-        let _step = self.session_lock.step().await;
-        let usable = self
-            .protocol_store
-            .load_session(address)
-            .await?
-            .is_some_and(|session| has_usable_session(&session));
-        // Replaced by another step since the encrypt failed.
-        if usable {
+        let session_lock = self.session_lock.clone();
+        let _step = session_lock.step().await;
+        // Started by another step while the bundle was fetched.
+        if self.has_usable_session(address).await? {
             return Ok(());
         }
-        self.protocol_store.delete_session(address).await
+        process_prekey_bundle(
+            address,
+            &self.local_address,
+            &mut self.protocol_store.clone(),
+            &mut self.protocol_store,
+            bundle,
+            SystemTime::now(),
+            &mut rng(),
+        )
+        .await
     }
 
     pub(crate) async fn delete_stale_session(

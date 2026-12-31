@@ -6,9 +6,8 @@ use std::{
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
-    process_prekey_bundle, Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni,
-    ProtocolStore, SenderCertificate, SenderKeyStore, ServiceId,
-    SessionNotFound, SignalProtocolError,
+    Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni, ProtocolStore,
+    SenderCertificate, SenderKeyStore, ServiceId, SignalProtocolError,
 };
 use rand::{rng, CryptoRng, Rng};
 use tracing::{debug, error, info, trace, warn};
@@ -17,7 +16,7 @@ use uuid::Uuid;
 use zkgroup::GROUP_IDENTIFIER_LEN;
 
 use crate::{
-    cipher::{get_preferred_protocol_address, ServiceCipher},
+    cipher::ServiceCipher,
     content::ContentBody,
     proto::{
         attachment_pointer::{
@@ -621,7 +620,6 @@ where
 
         let content_bytes = content.encode_to_vec();
 
-        let mut rng = rng();
         let session_lock = self.cipher.session_lock().clone();
 
         for _ in 0..4u8 {
@@ -720,26 +718,15 @@ where
                             .get_pre_key(&recipient, *missing_device_id)
                             .await?;
 
-                        let _step = session_lock.step().await;
-                        process_prekey_bundle(
-                            &remote_address,
-                            &self
-                                .local_aci
-                                .to_protocol_address(self.device_id)
-                                .expect("valid device id"),
-                            &mut self.protocol_store.clone(),
-                            &mut self.protocol_store,
-                            &pre_key,
-                            SystemTime::now(),
-                            &mut rng,
-                        )
-                        .await
-                        .map_err(|e| {
-                            error!("failed to create session: {}", e);
-                            MessageSenderError::UntrustedIdentity {
-                                address: recipient,
-                            }
-                        })?;
+                        self.cipher
+                            .start_session(&remote_address, &pre_key)
+                            .await
+                            .map_err(|e| {
+                                error!("failed to create session: {}", e);
+                                MessageSenderError::UntrustedIdentity {
+                                    address: recipient,
+                                }
+                            })?;
                     }
                 },
                 Err(ServiceError::StaleDevices(ref m)) => {
@@ -979,10 +966,7 @@ where
 
         for device_id in devices {
             trace!("sending message to device {}", device_id);
-            // `create_encrypted_message` may fail with `SessionNotFound` if the session is corrupted;
-            // see https://github.com/whisperfish/libsignal-client/commit/601454d20.
-            // If this happens, delete the session and retry.
-            for _attempt in 0..2 {
+            for attempt in 0..2 {
                 match self
                     .create_encrypted_message(
                         recipient,
@@ -996,34 +980,12 @@ where
                         messages.push(message);
                         break;
                     },
+                    // Deleted by another send since `create_encrypted_message` checked.
                     Err(MessageSenderError::ServiceError(
                         ServiceError::SignalProtocolError(
-                            SignalProtocolError::SessionNotFound(
-                                SessionNotFound {
-                                    address: Some(addr),
-                                    op,
-                                },
-                            ),
+                            SignalProtocolError::SessionNotFound(_),
                         ),
-                    )) => {
-                        // SessionNotFound is returned on certain session corruption.
-                        // Since delete_session *creates* a session if it doesn't exist,
-                        // the NotFound error is an indicator of session corruption.
-                        // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
-                        tracing::warn!("Potential session corruption for {}, deleting session", addr);
-                        match self.cipher.delete_unusable_session(&addr).await {
-                            Ok(()) => continue,
-                            Err(error) => {
-                                tracing::warn!(%error, %addr, "failed to delete session");
-                                return Err(
-                                    SignalProtocolError::SessionNotFound(
-                                        SessionNotFound::new(addr, op),
-                                    )
-                                    .into(),
-                                );
-                            },
-                        }
-                    },
+                    )) if attempt == 0 => continue,
                     Err(e) => return Err(e),
                 }
             }
@@ -1072,11 +1034,10 @@ where
 
         // establish a session with the recipient/device if necessary
         // no need to establish a session with ourselves (and our own current device)
-        if self
-            .protocol_store
-            .load_session(&recipient_protocol_address)
+        if !self
+            .cipher
+            .has_usable_session(&recipient_protocol_address)
             .await?
-            .is_none()
         {
             info!(
                 "establishing new session with {}",
@@ -1099,10 +1060,6 @@ where
                 Err(e) => Err(e)?,
             };
 
-            let mut rng = rng();
-            let session_lock = self.cipher.session_lock().clone();
-            let _step = session_lock.step().await;
-
             for pre_key_bundle in pre_keys {
                 if recipient == &self.local_aci
                     && self.device_id == pre_key_bundle.device_id()?
@@ -1111,26 +1068,11 @@ where
                     continue;
                 }
 
-                let pre_key_address = get_preferred_protocol_address(
-                    &self.protocol_store,
-                    recipient,
-                    pre_key_bundle.device_id()?,
-                )
-                .await?;
-
-                process_prekey_bundle(
-                    &pre_key_address,
-                    &self
-                        .local_aci
-                        .to_protocol_address(self.device_id)
-                        .expect("valid device id"),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store,
-                    &pre_key_bundle,
-                    SystemTime::now(),
-                    &mut rng,
-                )
-                .await?;
+                let pre_key_address =
+                    recipient.to_protocol_address(pre_key_bundle.device_id()?);
+                self.cipher
+                    .start_session(&pre_key_address, &pre_key_bundle)
+                    .await?;
             }
         }
 
