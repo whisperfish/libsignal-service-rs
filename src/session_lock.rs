@@ -1,25 +1,14 @@
-//! One session step at a time.
-
 use std::{fmt, sync::Arc};
 
 use tokio::sync::{Mutex, MutexGuard};
 
-/// Runs session steps (load a session, ratchet it, store it) one at a time.
-///
-/// Two steps on one session at once start from the same state: two messages go
-/// out with one counter, and the recipient drops the second as a duplicate.
-/// Give an account's [`ServiceCipher`](crate::cipher::ServiceCipher)s and
-/// [`MessageSender`](crate::sender::MessageSender)s one lock, as
-/// Signal-Android does with its [`SignalSessionLock`]. Steps never wait on the
-/// network.
-///
-/// [`SignalSessionLock`]: https://github.com/signalapp/Signal-Android/blob/main/lib/libsignal-service/src/main/java/org/whispersystems/signalservice/api/SignalSessionLock.java
+/// Serialises session steps (load, ratchet, store); overlapping ones lose messages.
+/// Share one per account, like Signal-Android's [SignalSessionLock](https://github.com/signalapp/Signal-Android/blob/main/lib/libsignal-service/src/main/java/org/whispersystems/signalservice/api/SignalSessionLock.java).
 #[derive(Clone, Default)]
 pub struct SessionLock(Arc<Mutex<()>>);
 
 impl SessionLock {
-    /// Waits for the steps before, in the order they asked; this one lasts as
-    /// long as the guard.
+    /// Don't hold the guard across network calls.
     pub async fn step(&self) -> MutexGuard<'_, ()> {
         self.0.lock().await
     }
@@ -33,22 +22,21 @@ impl fmt::Debug for SessionLock {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, time::SystemTime};
 
     use async_trait::async_trait;
     use base64::Engine;
     use futures::FutureExt;
     use libsignal_core::DeviceId;
     use libsignal_protocol::{
-        kem, message_decrypt, message_encrypt, process_prekey_bundle,
-        CiphertextMessage, Direction, GenericSignedPreKey, IdentityChange,
-        IdentityKey, IdentityKeyPair, IdentityKeyStore,
-        InMemSignalProtocolStore, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
-        KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyRecord,
-        PreKeySignalMessage, PreKeyStore, ProtocolAddress, ProtocolStore,
-        PublicKey, SenderKeyRecord, SenderKeyStore, ServiceId, SessionRecord,
-        SessionStore, SignalMessage, SignalProtocolError, SignedPreKeyId,
-        SignedPreKeyRecord, SignedPreKeyStore, Timestamp,
+        kem, process_prekey_bundle, Direction, GenericSignedPreKey,
+        IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore,
+        InMemSessionStore, InMemSignalProtocolStore, KeyPair, KyberPreKeyId,
+        KyberPreKeyRecord, KyberPreKeyStore, PreKeyBundle, PreKeyId,
+        PreKeyRecord, PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
+        SenderKeyRecord, SenderKeyStore, ServiceId, SessionRecord,
+        SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
+        SignedPreKeyStore, Timestamp,
     };
     use prost::Message;
     use rand::rng;
@@ -57,20 +45,22 @@ mod tests {
     use super::SessionLock;
     use crate::{
         cipher::ServiceCipher,
-        proto::{content, envelope::Type, Content, Envelope, NullMessage},
-        sender::OutgoingPushMessage,
+        proto::{content, Content, Envelope, NullMessage},
+        push_service::ServiceError,
         session_store::SessionStoreExt,
         utils::BASE64_RELAXED,
     };
 
     type Result<T> = std::result::Result<T, SignalProtocolError>;
+    type Cipher = ServiceCipher<Yielding>;
 
-    /// An in-memory store that, like one on disk, lets other tasks run while it
-    /// loads a session.
+    const ALICE: u32 = 1;
+    const BOB: u32 = 2;
+
+    /// Yields while loading a session, as a store on disk does.
     #[derive(Clone)]
     struct Yielding(Rc<RefCell<InMemSignalProtocolStore>>);
 
-    /// Runs one of the in-memory store's methods, which never wait.
     macro_rules! now {
         ($call:expr) => {
             $call
@@ -105,15 +95,17 @@ mod tests {
             &self,
             _: &ServiceId,
         ) -> Result<Vec<DeviceId>> {
-            Ok(vec![])
+            unimplemented!()
         }
 
+        // `InMemSessionStore` can't delete one session; these tests have only one.
         async fn delete_session(&self, _: &ProtocolAddress) -> Result<()> {
-            unimplemented!("not deleted in these tests")
+            self.0.borrow_mut().session_store = InMemSessionStore::new();
+            Ok(())
         }
 
         async fn delete_all_sessions(&self, _: &ServiceId) -> Result<usize> {
-            unimplemented!("not deleted in these tests")
+            unimplemented!()
         }
     }
 
@@ -137,40 +129,37 @@ mod tests {
 
         async fn is_trusted_identity(
             &self,
-            address: &ProtocolAddress,
-            identity: &IdentityKey,
-            direction: Direction,
+            _: &ProtocolAddress,
+            _: &IdentityKey,
+            _: Direction,
         ) -> Result<bool> {
-            now!(self
-                .0
-                .borrow()
-                .is_trusted_identity(address, identity, direction))
+            Ok(true)
         }
 
         async fn get_identity(
             &self,
-            address: &ProtocolAddress,
+            _: &ProtocolAddress,
         ) -> Result<Option<IdentityKey>> {
-            now!(self.0.borrow().get_identity(address))
+            unimplemented!()
         }
     }
 
     #[async_trait(?Send)]
     impl PreKeyStore for Yielding {
-        async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord> {
-            now!(self.0.borrow().get_pre_key(id))
+        async fn get_pre_key(&self, _: PreKeyId) -> Result<PreKeyRecord> {
+            unimplemented!()
         }
 
         async fn save_pre_key(
             &mut self,
-            id: PreKeyId,
-            record: &PreKeyRecord,
+            _: PreKeyId,
+            _: &PreKeyRecord,
         ) -> Result<()> {
-            now!(self.0.borrow_mut().save_pre_key(id, record))
+            unimplemented!()
         }
 
-        async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()> {
-            now!(self.0.borrow_mut().remove_pre_key(id))
+        async fn remove_pre_key(&mut self, _: PreKeyId) -> Result<()> {
+            unimplemented!()
         }
     }
 
@@ -211,14 +200,11 @@ mod tests {
 
         async fn mark_kyber_pre_key_used(
             &mut self,
-            id: KyberPreKeyId,
-            ec_id: SignedPreKeyId,
-            base_key: &PublicKey,
+            _: KyberPreKeyId,
+            _: SignedPreKeyId,
+            _: &PublicKey,
         ) -> Result<()> {
-            now!(self
-                .0
-                .borrow_mut()
-                .mark_kyber_pre_key_used(id, ec_id, base_key))
+            Ok(())
         }
     }
 
@@ -226,296 +212,238 @@ mod tests {
     impl SenderKeyStore for Yielding {
         async fn store_sender_key(
             &mut self,
-            sender: &ProtocolAddress,
-            distribution_id: Uuid,
-            record: &SenderKeyRecord,
+            _: &ProtocolAddress,
+            _: Uuid,
+            _: &SenderKeyRecord,
         ) -> Result<()> {
-            now!(self.0.borrow_mut().store_sender_key(
-                sender,
-                distribution_id,
-                record
-            ))
+            unimplemented!()
         }
 
         async fn load_sender_key(
             &mut self,
-            sender: &ProtocolAddress,
-            distribution_id: Uuid,
+            _: &ProtocolAddress,
+            _: Uuid,
         ) -> Result<Option<SenderKeyRecord>> {
-            now!(self.0.borrow_mut().load_sender_key(sender, distribution_id))
+            unimplemented!()
         }
     }
 
     impl ProtocolStore for Yielding {}
 
-    fn address(n: u128) -> ProtocolAddress {
+    fn address(of: u32) -> ProtocolAddress {
         ProtocolAddress::new(
-            Uuid::from_u128(n).to_string(),
+            Uuid::from_u128(of.into()).to_string(),
             DeviceId::new(1).unwrap(),
         )
     }
 
-    /// Bob, with a signed and a Kyber pre-key, and the bundle that starts a
-    /// session with him.
-    fn bob() -> (InMemSignalProtocolStore, PreKeyBundle) {
+    fn store(of: u32) -> (Yielding, IdentityKeyPair) {
+        let identity = IdentityKeyPair::generate(&mut rng());
+        let store = InMemSignalProtocolStore::new(identity, of).unwrap();
+        (Yielding(Rc::new(RefCell::new(store))), identity)
+    }
+
+    async fn bundle(
+        store: &mut Yielding,
+        identity: &IdentityKeyPair,
+    ) -> PreKeyBundle {
         let mut rng = rng();
-        let identity = IdentityKeyPair::generate(&mut rng);
-        let mut store = InMemSignalProtocolStore::new(identity, 2).unwrap();
         let signed = KeyPair::generate(&mut rng);
-        let signed_signature = identity
+        let signature = identity
             .private_key()
             .calculate_signature(&signed.public_key.serialize(), &mut rng)
             .unwrap();
-        let kyber = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
-        let kyber_signature = identity
-            .private_key()
-            .calculate_signature(&kyber.public_key.serialize(), &mut rng)
-            .unwrap();
-        now!(store.save_signed_pre_key(
+        let signed = SignedPreKeyRecord::new(
             1.into(),
-            &SignedPreKeyRecord::new(
-                1.into(),
-                Timestamp::from_epoch_millis(1),
-                &signed,
-                &signed_signature,
-            ),
-        ))
-        .unwrap();
-        now!(store.save_kyber_pre_key(
+            Timestamp::from_epoch_millis(1),
+            &signed,
+            &signature,
+        );
+        let kyber = KyberPreKeyRecord::generate(
+            kem::KeyType::Kyber1024,
             1.into(),
-            &KyberPreKeyRecord::new(
-                1.into(),
-                Timestamp::from_epoch_millis(1),
-                &kyber,
-                &kyber_signature,
-            ),
-        ))
+            identity.private_key(),
+        )
         .unwrap();
-        let bundle = PreKeyBundle::new(
-            2,
+        store.save_signed_pre_key(1.into(), &signed).await.unwrap();
+        store.save_kyber_pre_key(1.into(), &kyber).await.unwrap();
+        PreKeyBundle::new(
+            BOB,
             DeviceId::new(1).unwrap(),
             None,
             1.into(),
-            signed.public_key,
-            signed_signature.to_vec(),
+            signed.public_key().unwrap(),
+            signature.to_vec(),
             1.into(),
-            kyber.public_key,
-            kyber_signature.to_vec(),
+            kyber.public_key().unwrap(),
+            kyber.signature().unwrap(),
             *identity.identity_key(),
         )
-        .unwrap();
-        (store, bundle)
+        .unwrap()
     }
 
-    /// Alice's store, with a session with Bob that she has not used yet, and
-    /// Bob.
-    async fn alice_and_bob() -> (Yielding, InMemSignalProtocolStore) {
-        let mut csprng = rng();
-        let alice = Yielding(Rc::new(RefCell::new(
-            InMemSignalProtocolStore::new(
-                IdentityKeyPair::generate(&mut csprng),
-                1,
-            )
-            .unwrap(),
-        )));
-        let (bob, bundle) = bob();
+    async fn alice_and_bob() -> (Yielding, Cipher, Cipher) {
+        let (alice, _) = store(ALICE);
+        let (mut bob, identity) = store(BOB);
         process_prekey_bundle(
-            &address(2),
-            &address(1),
+            &address(BOB),
+            &address(ALICE),
             &mut alice.clone(),
             &mut alice.clone(),
-            &bundle,
-            std::time::SystemTime::now(),
-            &mut csprng,
-        )
-        .await
-        .unwrap();
-        (alice, bob)
-    }
-
-    fn alice_cipher(
-        alice: &Yielding,
-        lock: SessionLock,
-    ) -> ServiceCipher<Yielding> {
-        ServiceCipher::new(alice.clone(), vec![], address(1))
-            .with_session_lock(lock)
-    }
-
-    /// What Bob decrypts of a message from Alice.
-    async fn bob_reads(
-        bob: &mut InMemSignalProtocolStore,
-        message: OutgoingPushMessage,
-    ) -> Result<Vec<u8>> {
-        let bytes = BASE64_RELAXED.decode(message.content).unwrap();
-        let message = if message.r#type == Type::PrekeyMessage as u32 {
-            CiphertextMessage::PreKeySignalMessage(
-                PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
-            )
-        } else {
-            CiphertextMessage::SignalMessage(
-                SignalMessage::try_from(&bytes[..]).unwrap(),
-            )
-        };
-        message_decrypt(
-            &message,
-            &address(1),
-            &address(2),
-            &mut bob.session_store,
-            &mut bob.identity_store,
-            &mut bob.pre_key_store,
-            &bob.signed_pre_key_store,
-            &mut bob.kyber_pre_key_store,
+            &bundle(&mut bob, &identity).await,
+            SystemTime::now(),
             &mut rng(),
         )
         .await
+        .unwrap();
+        let cipher = ServiceCipher::new(alice.clone(), vec![], address(ALICE));
+        (alice, cipher, ServiceCipher::new(bob, vec![], address(BOB)))
     }
 
-    /// An envelope from Bob to Alice.
-    async fn bob_writes(bob: &mut InMemSignalProtocolStore) -> Envelope {
-        let mut content = Content {
+    fn another(cipher: &Cipher, one_lock: bool) -> Cipher {
+        let lock = if one_lock {
+            cipher.session_lock().clone()
+        } else {
+            SessionLock::default()
+        };
+        cipher.clone().with_session_lock(lock)
+    }
+
+    async fn write(cipher: &mut Cipher, from: u32, to: u32) -> Envelope {
+        let content = Content {
             content: Some(
                 content::Content::NullMessage(NullMessage::default()),
             ),
             ..Default::default()
-        }
-        .encode_to_vec();
-        // Padded as clients do, so that Alice can strip it.
-        content.push(0x80);
-        content.resize(content.len().div_ceil(160) * 160, 0);
-        let message = message_encrypt(
-            &content,
-            &address(1),
-            &address(2),
-            &mut bob.session_store,
-            &mut bob.identity_store,
-            std::time::SystemTime::now(),
-            &mut rng(),
-        )
-        .await
-        .unwrap();
+        };
+        let message = cipher
+            .encrypt(&address(to), None, &content.encode_to_vec(), &mut rng())
+            .await
+            .unwrap();
         Envelope {
-            r#type: Some(Type::DoubleRatchet.into()),
-            source_service_id: Some(address(2).name().to_owned()),
+            r#type: Some(message.r#type as i32),
+            source_service_id: Some(address(from).name().to_owned()),
             source_device_id: Some(1),
-            destination_service_id: Some(address(1).name().to_owned()),
-            content: Some(message.serialize().to_vec()),
+            destination_service_id: Some(address(to).name().to_owned()),
+            content: Some(BASE64_RELAXED.decode(message.content).unwrap()),
             ..Default::default()
         }
     }
 
-    /// Alice sends Bob two messages at once, from two ciphers on her one store;
-    /// what Bob decrypts of each.
-    async fn two_at_once(
-        lock: impl Fn() -> SessionLock,
-    ) -> Vec<Result<Vec<u8>>> {
-        let (alice, mut bob) = alice_and_bob().await;
-        let bob_address = address(2);
-        let (mut one, mut two) =
-            (alice_cipher(&alice, lock()), alice_cipher(&alice, lock()));
-        let (mut rng_one, mut rng_two) = (rng(), rng());
-        let (one, two) = futures::join!(
-            one.encrypt(&bob_address, None, b"one", &mut rng_one),
-            two.encrypt(&bob_address, None, b"two", &mut rng_two),
-        );
-        let mut decrypted = vec![];
-        for message in [one, two] {
-            decrypted.push(bob_reads(&mut bob, message.unwrap()).await);
+    async fn read(cipher: &mut Cipher, envelope: Envelope) -> Result<()> {
+        match cipher.open_envelope(envelope, &mut rng()).await {
+            Ok(_) => Ok(()),
+            Err(ServiceError::SignalProtocolError(error)) => Err(error),
+            Err(error) => panic!("{error}"),
         }
-        decrypted
     }
 
-    /// Without one lock, both messages go out with one counter, and the second
-    /// is lost.
+    async fn two_at_once(one_lock: bool) -> [Result<()>; 2] {
+        let (_, mut alice, mut bob) = alice_and_bob().await;
+        let mut other = another(&alice, one_lock);
+        let (one, two) = futures::join!(
+            write(&mut alice, ALICE, BOB),
+            write(&mut other, ALICE, BOB),
+        );
+        [read(&mut bob, one).await, read(&mut bob, two).await]
+    }
+
     #[tokio::test]
     async fn two_sends_at_once_share_a_counter() {
-        let decrypted = two_at_once(SessionLock::default).await;
-        assert!(decrypted[0].is_ok());
+        let read = two_at_once(false).await;
         assert!(
             matches!(
-                decrypted[1],
-                Err(SignalProtocolError::DuplicatedMessage(_, 0))
+                read,
+                [Ok(()), Err(SignalProtocolError::DuplicatedMessage(_, 0))]
             ),
-            "{:?}",
-            decrypted[1]
+            "{read:?}"
         );
     }
 
     #[tokio::test]
     async fn two_sends_under_one_lock_both_arrive() {
-        let lock = SessionLock::default();
-        let decrypted = two_at_once(|| lock.clone()).await;
-        assert!(decrypted.iter().all(Result::is_ok), "{decrypted:?}");
+        let read = two_at_once(true).await;
+        assert!(read.iter().all(Result::is_ok), "{read:?}");
     }
 
-    /// Alice receives a message from Bob, which turns her ratchet, while she
-    /// sends him one; the receive starts after each of a few head starts for the
-    /// send. What Bob decrypts of the message Alice sends after both, for each.
     async fn send_during_receive(
-        lock: impl Fn() -> SessionLock,
-    ) -> Vec<Result<Vec<u8>>> {
-        let bob_address = address(2);
-        let mut next = vec![];
-        for head_start in 0..4 {
-            let (alice, mut bob) = alice_and_bob().await;
-            // A message each way and one more from Alice, so that Bob's next
-            // message turns her ratchet.
-            let mut cipher = alice_cipher(&alice, lock());
-            let hello = cipher
-                .encrypt(&bob_address, None, b"hello", &mut rng())
-                .await
-                .unwrap();
-            bob_reads(&mut bob, hello).await.unwrap();
-            let reply = bob_writes(&mut bob).await;
-            cipher.open_envelope(reply, &mut rng()).await.unwrap();
-            let again = cipher
-                .encrypt(&bob_address, None, b"again", &mut rng())
-                .await
-                .unwrap();
-            bob_reads(&mut bob, again).await.unwrap();
+        one_lock: bool,
+        head_start: usize,
+    ) -> Result<()> {
+        let (_, mut alice, mut bob) = alice_and_bob().await;
+        // Leaves Bob's next message turning Alice's ratchet.
+        read(&mut bob, write(&mut alice, ALICE, BOB).await).await?;
+        read(&mut alice, write(&mut bob, BOB, ALICE).await).await?;
+        read(&mut bob, write(&mut alice, ALICE, BOB).await).await?;
 
-            let incoming = bob_writes(&mut bob).await;
-            let (mut send, mut receive) =
-                (alice_cipher(&alice, lock()), alice_cipher(&alice, lock()));
-            let (mut rng_send, mut rng_receive) = (rng(), rng());
-            let (during, received) = futures::join!(
-                send.encrypt(&bob_address, None, b"during", &mut rng_send),
-                async {
-                    for _ in 0..head_start {
-                        tokio::task::yield_now().await;
-                    }
-                    receive.open_envelope(incoming, &mut rng_receive).await
-                },
-            );
-            received.unwrap();
-            bob_reads(&mut bob, during.unwrap()).await.unwrap();
+        let incoming = write(&mut bob, BOB, ALICE).await;
+        let mut other = another(&alice, one_lock);
+        let (during, received) =
+            futures::join!(write(&mut alice, ALICE, BOB), async {
+                for _ in 0..head_start {
+                    tokio::task::yield_now().await;
+                }
+                read(&mut other, incoming).await
+            });
+        received.unwrap();
+        read(&mut bob, during).await.unwrap();
 
-            let after = cipher
-                .encrypt(&bob_address, None, b"after", &mut rng())
-                .await
-                .unwrap();
-            next.push(bob_reads(&mut bob, after).await);
-        }
-        next
+        read(&mut bob, write(&mut alice, ALICE, BOB).await).await
     }
 
-    /// Without one lock, the receive can store its step over the send's, and
-    /// Bob can't decrypt what Alice sends next.
     #[tokio::test]
     async fn a_receive_during_a_send_can_lose_the_send_step() {
-        let next = send_during_receive(SessionLock::default).await;
-        assert!(
-            next.iter().any(|next| matches!(
-                next,
+        let mut lost = false;
+        for head_start in 0..4 {
+            lost |= matches!(
+                send_during_receive(false, head_start).await,
                 Err(SignalProtocolError::InvalidMessage(..))
-            )),
-            "{next:?}"
-        );
+            );
+        }
+        assert!(lost);
     }
 
     #[tokio::test]
     async fn a_receive_and_a_send_under_one_lock_keep_both_steps() {
-        let lock = SessionLock::default();
-        let next = send_during_receive(|| lock.clone()).await;
-        assert!(next.iter().all(Result::is_ok), "{next:?}");
+        for head_start in 0..4 {
+            send_during_receive(true, head_start).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_session_is_deleted_unless_replaced() {
+        let (mut store, cipher, _) = alice_and_bob().await;
+        let bob = address(BOB);
+        let fresh = store.load_session(&bob).await.unwrap().unwrap();
+        let mut unusable = fresh.clone();
+        unusable.archive_current_state().unwrap();
+
+        store.store_session(&bob, &unusable).await.unwrap();
+        let step = cipher.session_lock().step().await;
+        let (deleted, ()) =
+            futures::join!(cipher.delete_unusable_session(&bob), async {
+                store.store_session(&bob, &fresh).await.unwrap();
+                drop(step);
+            });
+        deleted.unwrap();
+        assert!(store.load_session(&bob).await.unwrap().is_some());
+
+        store.store_session(&bob, &unusable).await.unwrap();
+        cipher.delete_unusable_session(&bob).await.unwrap();
+        assert!(store.load_session(&bob).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_registration_sent_to_is_deleted_as_stale() {
+        let (store, cipher, _) = alice_and_bob().await;
+        let bob = address(BOB);
+        for (sent_to, kept) in [(BOB + 1, true), (BOB, false)] {
+            cipher
+                .delete_stale_session(&bob, Some(sent_to))
+                .await
+                .unwrap();
+            let session = store.load_session(&bob).await.unwrap();
+            assert_eq!(session.is_some(), kept);
+        }
     }
 }

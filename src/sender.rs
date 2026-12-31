@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
@@ -643,6 +646,15 @@ where
                 .iter()
                 .map(|message| message.destination_device_id)
                 .collect();
+            let registration_ids: HashMap<DeviceId, u32> = messages
+                .iter()
+                .map(|message| {
+                    (
+                        message.destination_device_id,
+                        message.destination_registration_id,
+                    )
+                })
+                .collect();
             let messages = OutgoingPushMessages {
                 destination: recipient,
                 timestamp,
@@ -737,11 +749,11 @@ where
                             "dropping session with device {}",
                             extra_device_id
                         );
-                        let _step = session_lock.step().await;
-                        self.protocol_store
-                            .delete_service_addr_device_session(
+                        self.cipher
+                            .delete_stale_session(
                                 &recipient
                                     .to_protocol_address(*extra_device_id)?,
+                                registration_ids.get(extra_device_id).copied(),
                             )
                             .await?;
                     }
@@ -999,12 +1011,7 @@ where
                         // the NotFound error is an indicator of session corruption.
                         // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
                         tracing::warn!("Potential session corruption for {}, deleting session", addr);
-                        let session_lock = self.cipher.session_lock().clone();
-                        let step = session_lock.step().await;
-                        let deleted =
-                            self.protocol_store.delete_session(&addr).await;
-                        drop(step);
-                        match deleted {
+                        match self.cipher.delete_unusable_session(&addr).await {
                             Ok(()) => continue,
                             Err(error) => {
                                 tracing::warn!(%error, %addr, "failed to delete session");
@@ -1093,7 +1100,6 @@ where
             };
 
             let mut rng = rng();
-            // The bundles are fetched first: no step waits on the network.
             let session_lock = self.cipher.session_lock().clone();
             let _step = session_lock.step().await;
 

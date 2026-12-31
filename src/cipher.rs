@@ -11,7 +11,7 @@ use libsignal_protocol::{
     PlaintextContent, Pni, PreKeySignalMessage, PreKeyStore, ProtocolAddress,
     ProtocolStore, PublicKey, SealedSenderDecryptionResult, SenderCertificate,
     SenderKeyDistributionMessage, SenderKeyStore, ServiceId, SessionNotFound,
-    SessionStore, SessionUsabilityRequirements, SignalMessage,
+    SessionRecord, SessionStore, SessionUsabilityRequirements, SignalMessage,
     SignalProtocolError, SignedPreKeyStore, Timestamp,
     UnidentifiedSenderMessageContent,
 };
@@ -90,8 +90,7 @@ where
         }
     }
 
-    /// Takes session steps one after the other with everything else given
-    /// `lock`; see [`SessionLock`]. By default, only with its own clones.
+    /// By default, only clones of this cipher share a lock. See [`SessionLock`].
     pub fn with_session_lock(mut self, lock: SessionLock) -> Self {
         self.session_lock = lock;
         self
@@ -99,6 +98,46 @@ where
 
     pub fn session_lock(&self) -> &SessionLock {
         &self.session_lock
+    }
+
+    pub(crate) async fn delete_unusable_session(
+        &self,
+        address: &ProtocolAddress,
+    ) -> Result<(), SignalProtocolError> {
+        let _step = self.session_lock.step().await;
+        let usable = self
+            .protocol_store
+            .load_session(address)
+            .await?
+            .is_some_and(|session| has_usable_session(&session));
+        // Replaced by another step since the encrypt failed.
+        if usable {
+            return Ok(());
+        }
+        self.protocol_store.delete_session(address).await
+    }
+
+    pub(crate) async fn delete_stale_session(
+        &self,
+        address: &ProtocolAddress,
+        sent_to: Option<u32>,
+    ) -> Result<(), SignalProtocolError> {
+        let _step = self.session_lock.step().await;
+        let current = self
+            .protocol_store
+            .load_session(address)
+            .await?
+            .and_then(|session| session.remote_registration_id().ok());
+        if let (Some(current), Some(sent_to)) = (current, sent_to) {
+            // Replaced by another step since the send.
+            if current != sent_to {
+                return Ok(());
+            }
+        }
+        self.protocol_store
+            .delete_service_addr_device_session(address)
+            .await?;
+        Ok(())
     }
 
     /// Opens ("decrypts") an envelope.
@@ -127,7 +166,6 @@ where
                 .expect("valid protocol address name");
 
         if envelope.content.is_some() {
-            // One step with the sender key distribution message it may carry.
             let session_lock = self.session_lock.clone();
             let step = session_lock.step().await;
             let plaintext = self.decrypt(&envelope, csprng).await?;
@@ -617,13 +655,7 @@ where
             ))
         })?;
 
-        let record_usable = session_record
-            .has_usable_sender_chain(
-                SystemTime::now(),
-                SessionUsabilityRequirements::NotStale,
-            )
-            .unwrap_or(false);
-        if !record_usable {
+        if !has_usable_session(&session_record) {
             Err(SignalProtocolError::SessionNotFound(SessionNotFound::new(
                 address.clone(),
                 "encrypt",
@@ -751,6 +783,15 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
     }
 
     Ok(address)
+}
+
+fn has_usable_session(session: &SessionRecord) -> bool {
+    session
+        .has_usable_sender_chain(
+            SystemTime::now(),
+            SessionUsabilityRequirements::NotStale,
+        )
+        .unwrap_or(false)
 }
 
 /// Error thrown when the sealed sending decryption fails.
