@@ -116,18 +116,6 @@ impl Default for DeviceCapabilities {
     }
 }
 
-#[cfg(test)]
-mod test {
-    #[test]
-    fn device_capabilities_serialization_weird_casing() {
-        let capabilities = super::DeviceCapabilities::default();
-        let json = serde_json::to_string(&capabilities)
-            .expect("Serialize capabilities");
-        assert!(json.contains("usernameChangeSyncMessage"));
-        assert!(json.contains("profiles_v2"));
-    }
-}
-
 #[derive(Debug)]
 pub struct WhoAmIResponse {
     pub aci: Uuid,
@@ -285,5 +273,17 @@ impl SignalWebSocket<websocket::Identified> {
             .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    #[test]
+    fn device_capabilities_serialization_weird_casing() {
+        let capabilities = super::DeviceCapabilities::default();
+        let json = serde_json::to_string(&capabilities)
+            .expect("Serialize capabilities");
+        assert!(json.contains("usernameChangeSyncMessage"));
+        assert!(json.contains("profiles_v2"));
     }
 }

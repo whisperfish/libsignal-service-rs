@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
@@ -619,6 +622,7 @@ where
         let content_bytes = content.encode_to_vec();
 
         let mut rng = rng();
+        let session_lock = self.cipher.session_lock().clone();
 
         for _ in 0..4u8 {
             let Some(EncryptedMessages {
@@ -641,6 +645,15 @@ where
             let devices = messages
                 .iter()
                 .map(|message| message.destination_device_id)
+                .collect();
+            let registration_ids: HashMap<DeviceId, u32> = messages
+                .iter()
+                .map(|message| {
+                    (
+                        message.destination_device_id,
+                        message.destination_registration_id,
+                    )
+                })
                 .collect();
             let messages = OutgoingPushMessages {
                 destination: recipient,
@@ -686,6 +699,7 @@ where
                             "dropping session with device {}",
                             extra_device_id
                         );
+                        let _step = session_lock.step().await;
                         self.protocol_store
                             .delete_service_addr_device_session(
                                 &recipient
@@ -706,6 +720,7 @@ where
                             .get_pre_key(&recipient, *missing_device_id)
                             .await?;
 
+                        let _step = session_lock.step().await;
                         process_prekey_bundle(
                             &remote_address,
                             &self
@@ -734,10 +749,11 @@ where
                             "dropping session with device {}",
                             extra_device_id
                         );
-                        self.protocol_store
-                            .delete_service_addr_device_session(
+                        self.cipher
+                            .delete_stale_session(
                                 &recipient
                                     .to_protocol_address(*extra_device_id)?,
+                                registration_ids.get(extra_device_id).copied(),
                             )
                             .await?;
                     }
@@ -995,7 +1011,7 @@ where
                         // the NotFound error is an indicator of session corruption.
                         // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
                         tracing::warn!("Potential session corruption for {}, deleting session", addr);
-                        match self.protocol_store.delete_session(&addr).await {
+                        match self.cipher.delete_unusable_session(&addr).await {
                             Ok(()) => continue,
                             Err(error) => {
                                 tracing::warn!(%error, %addr, "failed to delete session");
@@ -1084,6 +1100,8 @@ where
             };
 
             let mut rng = rng();
+            let session_lock = self.cipher.session_lock().clone();
+            let _step = session_lock.step().await;
 
             for pre_key_bundle in pre_keys {
                 if recipient == &self.local_aci
