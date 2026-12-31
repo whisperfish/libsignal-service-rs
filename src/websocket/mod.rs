@@ -23,6 +23,7 @@ use crate::proto::{
     WebSocketResponseMessage,
 };
 use crate::push_service::{self, ServiceError};
+use pre_key_refusals::PreKeyRefusals;
 
 pub mod account;
 mod attachments;
@@ -31,6 +32,7 @@ pub mod calling;
 pub mod directory;
 pub mod keys;
 pub mod linking;
+mod pre_key_refusals;
 pub mod profile;
 pub mod registration;
 mod request;
@@ -85,6 +87,7 @@ pub struct SignalWebSocket<C: WebSocketType> {
     pub(crate) unidentified_push_service: PushService,
     grpc: GrpcChannels,
     inner: Arc<Mutex<SignalWebSocketInner>>,
+    pre_key_refusals: Arc<Mutex<PreKeyRefusals>>,
     request_sink: mpsc::Sender<(
         WebSocketRequestMessage,
         oneshot::Sender<Result<WebSocketResponseMessage, ServiceError>>,
@@ -368,6 +371,10 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         self.inner.lock().unwrap()
     }
 
+    fn pre_key_refusals(&self) -> MutexGuard<'_, PreKeyRefusals> {
+        self.pre_key_refusals.lock().unwrap()
+    }
+
     pub fn new(
         ws: WebSocket,
         grpc: GrpcChannels,
@@ -407,6 +414,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
                 request_sink: outgoing_request_sink,
                 unidentified_push_service,
                 grpc,
+                pre_key_refusals: Default::default(),
                 inner: Arc::new(Mutex::new(SignalWebSocketInner {
                     stream: Some(SignalRequestStream {
                         inner: incoming_request_stream,
