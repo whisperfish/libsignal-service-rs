@@ -510,7 +510,6 @@ where
                     csprng,
                 )
                 .await?
-                .as_slice()
                 .to_vec();
 
                 let session_record = self
