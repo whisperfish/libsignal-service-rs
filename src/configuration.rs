@@ -37,7 +37,8 @@ pub struct ServiceConfiguration {
 pub struct ServiceCredentials {
     pub aci: Option<uuid::Uuid>,
     pub pni: Option<uuid::Uuid>,
-    pub phonenumber: E164,
+    /// None for an account without a phone number.
+    pub phonenumber: Option<E164>,
     pub password: Option<String>,
     pub device_id: Option<DeviceId>,
 }
@@ -50,8 +51,8 @@ impl ServiceCredentials {
         })
     }
 
-    pub fn e164(&self) -> String {
-        self.phonenumber.to_string()
+    pub fn e164(&self) -> Option<String> {
+        self.phonenumber.as_ref().map(E164::to_string)
     }
 
     pub fn login(&self) -> String {
@@ -59,7 +60,7 @@ impl ServiceCredentials {
             if let Some(uuid) = self.aci.as_ref() {
                 uuid.to_string()
             } else {
-                self.e164()
+                self.e164().unwrap_or_default()
             }
         };
 

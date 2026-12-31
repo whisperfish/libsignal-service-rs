@@ -19,7 +19,8 @@ pub struct LinkAccountAttributes {
     pub fetches_messages: bool,
     pub name: String,
     pub registration_id: u32,
-    pub pni_registration_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pni_registration_id: Option<u32>,
     pub capabilities: LinkCapabilities,
 }
 
@@ -34,6 +35,8 @@ pub struct LinkCapabilities {
     /// while the account already has it on any existing device.
     pub spqr: bool,
     pub username_change_sync_message: bool,
+    /// Required by Signal-Server to link a device to an account without a phone number.
+    pub optional_phone_number: bool,
 }
 
 // https://github.com/signalapp/Signal-Desktop/blob/1e57db6aa4786dcddc944349e4894333ac2ffc9e/ts/textsecure/WebAPI.ts#L1287
@@ -43,6 +46,7 @@ impl Default for LinkCapabilities {
             attachment_backfill: false,
             spqr: true,
             username_change_sync_message: true,
+            optional_phone_number: false,
         }
     }
 }
@@ -52,7 +56,8 @@ impl Default for LinkCapabilities {
 pub struct LinkResponse {
     #[serde(rename = "uuid")]
     pub aci: Uuid,
-    pub pni: Uuid,
+    #[serde(default)]
+    pub pni: Option<Uuid>,
     #[serde(with = "serde_device_id")]
     pub device_id: DeviceId,
 }

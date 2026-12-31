@@ -91,9 +91,11 @@ pub struct RegistrationKeyPackage {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceActivationRequest {
     pub aci_signed_pre_key: SignedPreKeyEntity,
-    pub pni_signed_pre_key: SignedPreKeyEntity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pni_signed_pre_key: Option<SignedPreKeyEntity>,
     pub aci_pq_last_resort_pre_key: KyberPreKeyEntity,
-    pub pni_pq_last_resort_pre_key: KyberPreKeyEntity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pni_pq_last_resort_pre_key: Option<KyberPreKeyEntity>,
 }
 
 #[derive(Debug, Serialize)]

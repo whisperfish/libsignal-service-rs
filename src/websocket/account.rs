@@ -74,7 +74,8 @@ pub struct AccountAttributes {
     pub capabilities: Option<DeviceCapabilities>,
     #[serde(default, with = "serde_optional_prost_base64")]
     pub name: Option<DeviceName>,
-    pub pni_registration_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pni_registration_id: Option<u32>,
     #[serde(
         default,
         with = "serde_optional_base64",
@@ -101,6 +102,8 @@ pub struct DeviceCapabilities {
     pub profiles_v2: bool,
     #[serde(default)]
     pub username_change_sync_message: bool,
+    #[serde(default)]
+    pub optional_phone_number: bool,
 }
 
 impl Default for DeviceCapabilities {
@@ -112,6 +115,7 @@ impl Default for DeviceCapabilities {
             spqr: true,
             profiles_v2: false,
             username_change_sync_message: false,
+            optional_phone_number: false,
         }
     }
 }

@@ -461,7 +461,7 @@ impl AccountManager {
             ),
             aci: credentials.aci.as_ref().map(|u| u.to_string()),
             pni: credentials.pni.as_ref().map(uuid::Uuid::to_string),
-            number: Some(credentials.e164()),
+            number: credentials.e164(),
             provisioning_code: Some(provisioning_code),
             user_agent: None,
             profile_key: self.profile_key.as_ref().map(|x| x.bytes.to_vec()),
