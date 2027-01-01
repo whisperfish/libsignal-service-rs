@@ -1110,26 +1110,7 @@ where
             send_message_results
                 .into_iter()
                 .filter_map(|result| result.as_ref().ok())
-                .map(|sent| {
-                    let SentMessage {
-                        recipient,
-                        unidentified,
-                        used_identity_key,
-                        ..
-                    } = sent;
-                    UnidentifiedDeliveryStatus {
-                        destination_service_id: Some(
-                            recipient.service_id_string(),
-                        ),
-                        destination_service_id_binary: Some(
-                            recipient.service_id_binary(),
-                        ),
-                        unidentified: Some(*unidentified),
-                        destination_pni_identity_key: Some(
-                            used_identity_key.serialize().into(),
-                        ),
-                    }
-                })
+                .map(unidentified_delivery_status)
                 .collect();
         Some(ContentBody::SynchronizeMessage(SyncMessage {
             content: Some(sync_message::Content::Sent(sync_message::Sent {
@@ -1150,5 +1131,52 @@ where
             })),
             ..SyncMessage::with_padding(&mut rng())
         }))
+    }
+}
+
+// Signal-Android saves this key as the identity of a PNI, so it's set only for PNI recipients.
+fn unidentified_delivery_status(
+    sent: &SentMessage,
+) -> sync_message::sent::UnidentifiedDeliveryStatus {
+    sync_message::sent::UnidentifiedDeliveryStatus {
+        destination_service_id: Some(sent.recipient.service_id_string()),
+        destination_service_id_binary: Some(sent.recipient.service_id_binary()),
+        unidentified: Some(sent.unidentified),
+        destination_pni_identity_key: matches!(
+            sent.recipient,
+            ServiceId::Pni(_)
+        )
+        .then(|| sent.used_identity_key.serialize().into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent_to(recipient: ServiceId) -> SentMessage {
+        SentMessage {
+            recipient,
+            devices: vec![],
+            used_identity_key: *IdentityKeyPair::generate(&mut rng())
+                .identity_key(),
+            unidentified: true,
+            needs_sync: true,
+        }
+    }
+
+    #[test]
+    fn transcript_gives_identity_key_of_pni_only() {
+        let uuid = uuid::Uuid::from_u128(0x69f3_5f55);
+        let aci =
+            unidentified_delivery_status(&sent_to(Aci::from(uuid).into()));
+        assert_eq!(aci.destination_pni_identity_key, None);
+
+        let pni_sent = sent_to(Pni::from(uuid).into());
+        let pni = unidentified_delivery_status(&pni_sent);
+        assert_eq!(
+            pni.destination_pni_identity_key,
+            Some(pni_sent.used_identity_key.serialize().to_vec())
+        );
     }
 }
