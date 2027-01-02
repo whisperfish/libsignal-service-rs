@@ -57,6 +57,12 @@ impl CredentialResponse {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthCredentialSalt {
+    auth_credential_salt: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialsCacheError {
     #[error("failed to read values from cache: {0}")]
@@ -197,12 +203,43 @@ impl<C: CredentialsCache> GroupsManager<C> {
             })?
         };
 
+        let auth_credential_response = auth_credential_response.clone();
+        // Without a PNI the server derives a stand-in from the ACI and a salt.
+        let salt = if self.service_ids.pni.is_nil() {
+            Some(self.auth_credential_salt().await?)
+        } else {
+            None
+        };
+
         self.get_authorization_string(
             csprng,
             group_secret_params,
-            auth_credential_response.clone(),
+            auth_credential_response,
             today,
+            salt.as_deref(),
         )
+    }
+
+    async fn auth_credential_salt(&mut self) -> Result<Vec<u8>, ServiceError> {
+        let response: AuthCredentialSalt = self
+            .identified_push_service
+            .request(
+                Method::GET,
+                Endpoint::service("/v1/accounts/whoami"),
+                HttpAuthOverride::NoOverride,
+            )?
+            .send()
+            .await?
+            .service_error_for_status()
+            .await?
+            .json()
+            .await?;
+        let salt = response.auth_credential_salt.ok_or({
+            ServiceError::InvalidFrame {
+                reason: "account without a PNI got no auth credential salt",
+            }
+        })?;
+        Ok(BASE64_RELAXED.decode(salt)?)
     }
 
     fn get_authorization_string<R: Rng + CryptoRng>(
@@ -211,16 +248,17 @@ impl<C: CredentialsCache> GroupsManager<C> {
         group_secret_params: GroupSecretParams,
         credential_response: AuthCredentialWithPniResponse,
         today: u64,
+        salt: Option<&[u8]>,
     ) -> Result<HttpAuth, ServiceError> {
         let redemption_time = zkgroup::Timestamp::from_epoch_seconds(today);
 
-        let auth_credential_bytes =
-            zkgroup::serialize(&credential_response.receive(
-                &self.server_public_params,
-                self.service_ids.aci(),
-                self.service_ids.pni(),
-                redemption_time,
-            )?);
+        let auth_credential_bytes = zkgroup::serialize(&receive_credential(
+            credential_response,
+            &self.server_public_params,
+            &self.service_ids,
+            salt,
+            redemption_time,
+        )?);
 
         let auth_credential =
             AuthCredentialWithPni::new(&auth_credential_bytes)
@@ -458,4 +496,66 @@ fn current_days_seconds() -> (u64, u64) {
     let today_plus_7_days = today + Days::new(7);
 
     (days_seconds(today), days_seconds(today_plus_7_days))
+}
+
+fn receive_credential(
+    response: AuthCredentialWithPniResponse,
+    server_public_params: &ServerPublicParams,
+    service_ids: &ServiceIds,
+    salt: Option<&[u8]>,
+    redemption_time: zkgroup::Timestamp,
+) -> Result<AuthCredentialWithPni, zkgroup::ZkGroupVerificationFailure> {
+    match salt {
+        Some(salt) => response.receive_without_pni(
+            server_public_params,
+            service_ids.aci(),
+            salt,
+            redemption_time,
+        ),
+        None => response.receive(
+            server_public_params,
+            service_ids.aci(),
+            service_ids.pni(),
+            redemption_time,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use uuid::Uuid;
+    use zkgroup::{
+        auth::AuthCredentialWithPniZkcResponse, ServerSecretParams, Timestamp,
+    };
+
+    use super::*;
+
+    #[test]
+    fn receives_a_credential_issued_without_a_pni() {
+        let server = ServerSecretParams::generate([1; 32]);
+        let service_ids = ServiceIds {
+            aci: Uuid::from_u128(1),
+            pni: Uuid::nil(),
+        };
+        let salt = [2; 32];
+        let redemption_time = Timestamp::from_epoch_seconds(0);
+        let response = AuthCredentialWithPniResponse::Zkc(
+            AuthCredentialWithPniZkcResponse::issue_credential_without_pni(
+                service_ids.aci(),
+                &salt,
+                redemption_time,
+                &server,
+                [3; 32],
+            ),
+        );
+
+        receive_credential(
+            response,
+            &server.get_public_params(),
+            &service_ids,
+            Some(&salt),
+            redemption_time,
+        )
+        .expect("valid credential");
+    }
 }
