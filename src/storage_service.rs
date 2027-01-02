@@ -42,7 +42,7 @@ use crate::configuration::Endpoint;
 use crate::master_key::StorageServiceKey;
 use crate::proto::{
     ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest,
-    StorageRecord,
+    StorageRecord, WriteOperation,
 };
 use crate::push_service::protobuf::ProtobufResponseExt;
 use crate::push_service::SignalServiceResponse;
@@ -186,11 +186,42 @@ impl StorageService {
         keys: Vec<Vec<u8>>,
         record_ikm: Option<&[u8]>,
     ) -> Result<Vec<StorageRecord>, StorageServiceError> {
+        let items = self.read_storage_items(keys).await?;
+        items
+            .items
+            .iter()
+            .map(|item| Self::decrypt_item(&self.storage_key, item, record_ikm))
+            .collect()
+    }
+
+    /// Like [`Self::read_items`], but return each item's decrypted bytes
+    /// undecoded, so a caller changing a record keeps fields it doesn't know.
+    pub async fn read_items_raw(
+        &self,
+        keys: Vec<Vec<u8>>,
+        record_ikm: Option<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageServiceError> {
+        let items = self.read_storage_items(keys).await?;
+        items
+            .items
+            .iter()
+            .map(|item| {
+                let key =
+                    Self::item_key(&self.storage_key, &item.key, record_ikm);
+                Ok((item.key.clone(), decrypt(&key, &item.value)?))
+            })
+            .collect()
+    }
+
+    async fn read_storage_items(
+        &self,
+        keys: Vec<Vec<u8>>,
+    ) -> Result<StorageItems, StorageServiceError> {
         let body = ReadOperation { read_key: keys };
         let mut buf = Vec::with_capacity(body.encoded_len());
         body.encode(&mut buf).expect("infallible encode into Vec");
 
-        let items: StorageItems = self
+        Ok(self
             .service
             .request(
                 Method::PUT,
@@ -204,13 +235,7 @@ impl StorageService {
             .service_error_for_status()
             .await?
             .protobuf()
-            .await?;
-
-        items
-            .items
-            .iter()
-            .map(|item| Self::decrypt_item(&self.storage_key, item, record_ikm))
-            .collect()
+            .await?)
     }
 
     // -- crypto ------------------------------------------------------------
@@ -235,6 +260,49 @@ impl StorageService {
             version: record.version,
             value: encrypt(&key, &record.encode_to_vec()),
         }
+    }
+
+    /// The account's storage key.
+    pub fn storage_key(&self) -> &StorageServiceKey {
+        &self.storage_key
+    }
+
+    /// Encrypt raw item bytes for a [`WriteOperation`].
+    pub fn encrypt_item_raw(
+        storage_key: &StorageServiceKey,
+        raw_id: Vec<u8>,
+        plaintext: &[u8],
+        record_ikm: Option<&[u8]>,
+    ) -> StorageItem {
+        let key = Self::item_key(storage_key, &raw_id, record_ikm);
+        StorageItem {
+            key: raw_id,
+            value: encrypt(&key, plaintext),
+        }
+    }
+
+    /// Write a new manifest and its changed items. Returns `false` when
+    /// another client wrote first (HTTP 409); read again and redo the change.
+    pub async fn write(
+        &self,
+        operation: &WriteOperation,
+    ) -> Result<bool, StorageServiceError> {
+        let response = self
+            .service
+            .request(
+                Method::PUT,
+                Endpoint::storage("/v1/storage"),
+                HttpAuthOverride::Identified(self.credentials.clone()),
+            )?
+            .header("Content-Type", "application/x-protobuf")
+            .body(operation.encode_to_vec())
+            .send()
+            .await?;
+        if response.status().as_u16() == 409 {
+            return Ok(false);
+        }
+        response.service_error_for_status().await?;
+        Ok(true)
     }
 
     /// Decrypt a [`StorageItem`] into a [`StorageRecord`].
@@ -390,6 +458,24 @@ mod tests {
         );
         assert_eq!(
             StorageService::decrypt_item(&storage_key, &modern, Some(&ikm))
+                .unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn raw_items_decrypt_like_decoded_ones() {
+        let storage_key = StorageServiceKey { inner: [9u8; 32] };
+        let ikm = [4u8; 32];
+        let record = StorageRecord { record: None };
+        let item = StorageService::encrypt_item_raw(
+            &storage_key,
+            vec![1u8; 16],
+            &record.encode_to_vec(),
+            Some(&ikm),
+        );
+        assert_eq!(
+            StorageService::decrypt_item(&storage_key, &item, Some(&ikm))
                 .unwrap(),
             record
         );
